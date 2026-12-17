@@ -1,0 +1,301 @@
+<p align="center"><img src="client/public/mark.svg" width="60" alt=""></p>
+<h1 align="center">FrameIsle</h1>
+
+<p align="center">
+  <strong>面向长视频内容理解的 Video Agent</strong><br>
+  上传视频，提出分析目标，获得带时间戳证据的结构化结论，并围绕同一视频继续追问。
+</p>
+
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/Java-21-E76F00?style=flat-square" alt="Java 21">
+  <img src="https://img.shields.io/badge/Spring%20Boot-3.5.9-6DB33F?style=flat-square" alt="Spring Boot 3.5.9">
+  <img src="https://img.shields.io/badge/Vue-3-42B883?style=flat-square" alt="Vue 3">
+  <img src="https://img.shields.io/badge/LangChain4j-Agent-20232A?style=flat-square" alt="LangChain4j">
+</p>
+
+<p align="center">
+  <a href="#项目预览">项目预览</a> ·
+  <a href="#核心功能">核心功能</a> ·
+  <a href="#系统流程">系统流程</a> ·
+  <a href="#本地运行">本地运行</a> ·
+  <a href="#维护与许可">维护与许可</a>
+</p>
+
+---
+
+## 项目预览
+
+![FrameIsle 视频工作台](docs/images/frameisle-home.png)
+
+点击首页的「**帧**是视频每一帧」即可打开[功能介绍](docs/images/features.png)。从介绍页返回工作台时，输入框里粘贴的视频链接会保留。
+
+| 视频资料库 | 选择分析模式与目标 |
+| --- | --- |
+| ![视频资料库](docs/images/video-library.png) | ![分析模式与目标](docs/images/agent-compose.png) |
+
+<details>
+<summary>查看分析结果和登录界面</summary>
+
+![示例课程的时间戳、证据与追问](docs/images/analysis.png)
+
+![登录 FrameIsle](docs/images/login-register.png)
+
+</details>
+
+---
+
+## 核心功能
+
+长视频处理天然是**长耗时、高资源消耗、外部调用成本敏感**的场景。FrameIsle 的设计都围绕这一背景展开，可以概括为四层能力。
+
+### 🎬 可靠的视频任务链路
+
+> 把大文件上传与耗时的视频解析从请求主链路中剥离，提交即返回，不阻塞、不重复烧钱。
+
+- **分片上传 + 断点续传** — 前端按 5 MB 分片，Redis 记录已完成分片，MinIO 保存合并后的视频，弱网中断后可从断点续传。
+- **异步削峰** — RocketMQ 将视频解析移出请求线程，提交后立即返回任务 ID；任务按「媒体记录 + 分析目标 + 模式」隔离，同内容结果通过共享锁复用，避免重复消费和重复计算。
+- **成本护栏** — 用户级与全局令牌桶限制 AI 请求速率；ASR 与模型调用采用有限次数的指数退避重试，兜底第三方网络抖动。
+
+### 🧩 时序多模态 VideoContext
+
+> 把语音、画面文字与时间戳融合成一份可检索、可校验的统一上下文。
+
+- **双分支抽取** — FFmpeg 将音频按 60 秒切片，同时通过场景变化检测抽取关键帧，并以 30 秒保底采样避免遗漏静态板书。
+- **并行与容错** — ASR 与 OCR 使用独立有界线程池并行执行；相邻画面通过感知哈希去重，单路失败时仍保留另一条有效信息。
+- **统一结构** — 语音区间、OCR 文本、关键帧与时间戳被合并为统一的 `VideoSegment`，后续检索与校验不再依赖底层模型格式。
+
+```text
+[02:00 - 03:00]
+ASR      接下来讲解二叉树的前序遍历
+OCR      前序遍历：根节点、左子树、右子树
+Evidence frame_000125.jpg
+```
+
+### 🔁 有证据约束的 AgentLoop
+
+> 每条结论都必须绑定可在原始视频中核验的时间戳证据，拒绝模型自由发挥。
+
+- **角色分工** — Planner 将用户目标拆成可执行任务，Executor 生成固定结构的结论、证据与建议。
+- **闭环校验** — Critic 检查目标覆盖、结构完整性与时间戳证据；不通过时依据缺失内容和时间范围定向重新检索。
+- **自动模式路由** — 根据用户目标自动选择通用、学习、审查或创作模式；路由不可用时回退通用模式，不阻断分析任务。
+- **四类结构化产物** — 通用模式生成结论与建议，学习模式生成大纲、自测题与易错点，审查模式定位逻辑漏洞与存疑结论，创作模式提取爆点、标题与口播脚本。
+- **成本可控** — AgentLoop 最多执行两轮，既允许定向修正，也通过轮次上限约束延迟与 Token 成本。
+
+### 🔍 长视频检索与断点恢复
+
+> 面向数小时长视频的分段检索，以及分阶段可恢复的任务状态机。
+
+- **混合检索** — 每 5 分钟生成片段摘要、关键词与 Embedding，通过关键词匹配与 Qdrant 语义召回选出 TopK 原始证据。
+- **优雅降级** — Qdrant 或 Embedding 服务不可用时，退化到本地关键词与已有向量排序，不阻断主分析链路。
+- **断点恢复** — Checkpoint 以 MySQL 为恢复真源，Redis 用于协调任务，持久化 `VideoContext`、分块、计划、Critic 状态与最终结果。
+- **状态可观测** — 前端通过 SSE 接收任务阶段；失败消息写入独立失败主题与失败任务表，可由管理接口重新投递。
+
+## 系统流程
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User as 用户
+    participant Web as Vue 工作台
+    participant API as Spring Boot API
+    participant MQ as RocketMQ
+    participant Worker as 分析消费者
+    participant Context as VideoContext
+    participant Search as Qdrant 检索
+    participant Agent as AgentLoop
+    participant State as MySQL + Redis
+
+    User->>Web: 上传视频并填写分析目标
+    Web->>API: 分片上传与合并
+    API->>MQ: 投递视频分析任务
+    API-->>Web: 返回 202 Accepted
+    MQ->>Worker: 异步消费
+    Worker->>State: 查询幂等结果与 Checkpoint
+
+    alt 已存在可恢复结果
+        State-->>Worker: 返回最近成功阶段
+    else 首次解析
+        par 语音分支
+            Worker->>Context: FFmpeg 分段 + ASR
+        and 视觉分支
+            Worker->>Context: 关键帧抽取 + OCR
+        end
+        Context->>State: 保存时序多模态上下文
+    end
+
+    Worker->>Search: 摘要、关键词与 Embedding 混合检索
+    Search-->>Agent: 返回相关原始证据
+    loop Critic 未通过且未达到两轮
+        Agent->>Agent: Planner -> Executor -> Critic
+        Agent->>Search: 按反馈定向补充证据
+    end
+    Agent->>State: 保存结构化结果与 Checkpoint
+    Worker-->>Web: SSE 推送阶段与最终结果
+    Web-->>User: 展示结论、证据与后续追问
+```
+
+## 技术栈
+
+| 层次 | 技术 | 用途 |
+| :--- | :--- | :--- |
+| Web | Vue 3、Vite、SSE、Marked | 上传、Agent 工作台、实时进度与安全 Markdown 展示 |
+| API | Java 21、Spring Boot 3.5.9、Undertow、MyBatis-Plus | 鉴权、媒体管理、任务编排与 REST API |
+| 异步与缓存 | RocketMQ 5.3.4、Redis 7.4、Redisson | 异步削峰、状态缓存、限流、锁与消费幂等 |
+| 数据与存储 | MySQL 8、MinIO、Qdrant | 业务数据、视频对象、Checkpoint 与向量检索 |
+| 视频与 AI | FFmpeg、PaddleOCR（PP-OCRv6 Small）、LangChain4j、DeepSeek、TeleSpeechASR、BGE-M3 | 音视频处理、多模态解析、Agent 推理与 Embedding |
+| 部署 | Docker Compose | 本地中间件编排 |
+
+---
+
+## 本地运行
+
+### 环境要求
+
+| 组件 | 要求 | 说明 |
+| :--- | :--- | :--- |
+| JDK | 21 | 后端运行环境 |
+| Node.js | 22.12+ | Vue 与 Vite 构建环境 |
+| Docker | Compose v2 | 启动 MySQL、Redis、MinIO、Qdrant 与 RocketMQ |
+| FFmpeg | `ffmpeg` 和 `ffprobe` 均可调用 | 音频切分与关键帧抽取 |
+| PaddleOCR | Maven 按构建平台引入 [RapidOCR Java](https://github.com/MyMonsterCat/RapidOcr-Java) 和 ONNX 原生库 | v6 首次构建前准备模型。推理只使用本地 CPU，不依赖 Python 服务 |
+| yt-dlp | 可选 | 仅解析在线视频链接时需要 |
+
+建议先确认命令均可用：
+
+```bash
+java -version
+node --version
+docker compose version
+ffmpeg -version
+```
+
+后端在首次识别关键帧时自动启动一个独立的 Java 子进程，串行处理画面并复用模型。损坏帧、超时或子进程退出会进入原有的缺帧处理流程，下一帧按需重新启动。临时目录需允许加载原生库，构建机和运行机的操作系统及架构需匹配。已完成的视频会继续使用缓存，新上传的视频才会触发新的识别流程。
+
+### PP-OCRv6 Small 模型准备
+
+从源码首次构建时，在仓库根目录用独立 Python 环境执行下列命令。已经包含模型的 JAR 无需此步骤。
+
+```bash
+python -m pip install onnx==1.20.1 PyYAML==6.0.3
+python scripts/prepare-ocr-v6.py
+```
+
+脚本下载 PaddlePaddle 官方 [Small 检测模型](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx)和[识别模型](https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx)，核对 SHA-256，从识别配置导出 18,708 个字符。为兼容现有原生库，仅对这个固定版本的检测模型将 ONNX IR 声明从 10 调整到 8。脚本检查模型结构并确认其余字节完全不变。生成物在 `server/src/main/resources/ocr-v6/`，不提交 Git，由 Maven 在下次构建时打包。
+
+后端默认使用 **PP-OCRv6 Small**。未设置 `OCR_MODEL`、设置为 `v6` 或沿用旧配置 `auto` 时，缺少任一模型文件都会报错，不会自动降级。仅显式设置 `OCR_MODEL=v4` 才会切换到旧版。修改配置后重启后端，首次识别时可在日志中确认 `Starting PaddleOCR model=v6`。GitHub Actions 的 `backend` 和 `full-stack` 任务在构建前自动准备并校验 v6 模型。
+
+在 `server` 目录中可独立验证 OCR，无需启动数据库和模型 API。Windows PowerShell 下执行以下命令，Linux 下可运行 `FRAMEISLE_MEDIA_IT=1 ./mvnw -Dtest=OcrUtilsTest test`。
+
+```powershell
+$env:OCR_MODEL = "v6"
+$env:FRAMEISLE_MEDIA_IT = "1"
+.\mvnw.cmd "-Dtest=OcrUtilsTest" test
+```
+
+### 1. 准备配置
+
+```bash
+cp .env.example .env
+```
+
+编辑 `.env`，至少替换数据库、Redis、MinIO、Qdrant 的示例密码并设置 `SILICONFLOW_API_KEY`。全新数据库中 `DB_USERNAME` 与 `MYSQL_APP_USER` 应保持一致；`MYSQL_ROOT_PASSWORD` 仅供数据库初始化使用。密钥只保存在本地 `.env`，不要提交到仓库。
+
+默认 LLM 为 `deepseek-ai/DeepSeek-V3.2`。历史示例模型 `deepseek-ai/DeepSeek-R1-Distill-Qwen-32B` 已被硅基流动禁用，会返回 `Model disabled`。`LLM_TIMEOUT_SECONDS` 默认是 `300`，用于避免长视频证据分析在模型响应尚未返回时过早超时；模型或超时配置变更后需要重启后端。
+
+如需将推理和 Embedding 接入其他 OpenAI 兼容服务，请在 `.env` 中设置 `SPRING_PROFILES_ACTIVE=gateway`、`GATEWAY_BASE_URL`（含版本路径）和 `GATEWAY_API_KEY`，并按服务商提供的名称填写 `LLM_MODEL` 和 `EMBEDDING_MODEL`。语音转写仍使用 `SILICONFLOW_API_KEY`。更换向量模型时请使用新的 `QDRANT_COLLECTION` 并重建索引。
+
+### 2. 启动中间件
+
+```bash
+./scripts/dev-up.sh
+```
+
+首次启动会从固定的 MinIO 源码版本构建本地镜像，需要能访问 GitHub 和 Go 模块源。脚本会检查本机命令与版本、校验 Compose 配置，并等待 MySQL、Redis、MinIO、Qdrant 和 RocketMQ 启动。中间件与后端默认只监听 `127.0.0.1`，不会直接暴露到局域网；远程部署时再显式修改 `SERVER_ADDRESS` 并配置反向代理。
+
+设置 `QDRANT_ENABLED=false` 可以跳过向量服务。手工运行 Compose 时，启用向量服务需设置 `QDRANT_API_KEY` 并指定 `--profile vector`。停止时使用相同的 profile。
+
+### 3. 启动后端
+
+升级前备份数据库。空库直接执行 Flyway，已纳管的数据库保留 V1 至 V3 校验和。仅首次接管已确认兼容且没有迁移历史的旧库时，临时启用 `FLYWAY_BASELINE_ON_MIGRATE=true`，迁移后恢复默认值。V4 至 V6 的变更见[审查处理记录](docs/review-2026-12-12.md)。升级 V7、V8 前先暂停旧消费者，按[升级、巡检和回滚说明](docs/analysis-reliability.md#升级巡检和回滚)操作。
+
+```bash
+set -a
+source .env
+set +a
+
+cd server
+./mvnw spring-boot:run
+```
+
+后端默认地址为 `http://localhost:9090`，启动时会初始化项目所需数据表。另开终端确认服务可用：
+
+```bash
+curl http://localhost:9090/health
+```
+
+成功时返回 `{"code":0,"message":"success","data":"UP"}`。
+
+### 4. 启动前端
+
+```bash
+set -a
+source .env
+set +a
+
+cd client
+npm ci
+npm run dev
+```
+
+浏览器访问 `http://localhost:5173`。开发环境默认通过 Vite 代理访问后端；后端地址不同时修改 `VITE_DEV_PROXY_TARGET`，前后端分开部署时再设置 `VITE_API_BASE_URL`。
+
+启动前端后，可以直接查看[功能介绍](http://localhost:5173/#features)和[分析示例](http://localhost:5173/?demo)。示例使用内置数据，无需启动后端或调用模型。
+
+### 常见问题
+
+| 现象 | 处理方式 |
+| :--- | :--- |
+| 后端无法连接 MySQL 或 Redis | 运行 `docker compose --env-file .env ps`，确认服务健康且 `.env` 密码一致 |
+| 页面提示无法连接后端 | 先访问 `/health`；再检查 `VITE_DEV_PROXY_TARGET` 或 `VITE_API_BASE_URL` |
+| 视频解析提示命令不存在 | 确认 `ffmpeg`、`ffprobe` 可在终端执行，必要时配置 `FFMPEG_DIR` |
+| AI 接口返回 401 或模型不可用 | 检查 `SILICONFLOW_API_KEY` 与模型名称，修改后重启后端 |
+| Maven 提示 `maven-default-http-blocker` | 在 `server` 目录执行 `./mvnw -s .mvn/central-settings.xml spring-boot:run`，临时绕过失效的用户级镜像 |
+
+停止本地中间件：
+
+```bash
+docker compose --env-file .env --profile vector down
+```
+
+该命令不会删除 `mysql/data`、`redis/data`、`minio/data`、`qdrant/data` 或 RocketMQ 命名卷。需要完全重置时请先备份，再使用 `docker compose --env-file .env down --volumes` 并手动清理这些数据目录。
+
+## 目录结构
+
+```text
+FrameIsle
+├── client/              # Vue 3 工作台
+├── server/              # Spring Boot API 与 Video Agent
+├── extension/           # Chrome 侧栏扩展与回归测试
+├── docs/                # 设计、审查报告与项目截图
+├── scripts/             # 本地启动脚本
+├── rocketmq/            # Broker 配置
+├── docker-compose.yml   # 中间件编排
+└── .env.example         # 本地配置模板
+```
+
+## 性能与开发规范
+
+默认每个后端实例同时处理 2 个分析消息、运行最多 2 个媒体工具进程；FFmpeg 编解码与滤镜、OCR 的线程预算默认为 1。可以在 `.env` 中通过 `ANALYSIS_WORKER_CONCURRENCY`、`MEDIA_MAX_PROCESSES`、`MEDIA_PROCESS_THREADS` 调整。限制作用于单个后端实例，多实例部署需要按总机器容量分配预算。重负载会排队，媒体工具等待超过 30 秒时提示繁忙，不应通过无限提高并发来消除排队。
+
+知识分块与视频预处理分别复用已有检查点。关键帧按视频时长和临时盘可用空间分配。模型请求按剩余预算限制输出，优先按服务商返回的用量估算成本。详见[分析质量、故障演练与监控](docs/analysis-reliability.md)。
+
+Java 使用 Google Java Format，网页与扩展使用 Prettier，CI 检查格式、分层依赖与功能回归。开发命令及目录职责见 [贡献规范](CONTRIBUTING.md)，实测结果和边界见 [性能与代码治理报告](docs/performance-review-2026-11-22.md)。
+
+---
+
+## 维护与许可
+
+[quan-viet](https://github.com/quan-viet) 维护 FrameIsle。本版本重新设计了视频工作台和浏览器侧栏，新增功能介绍页，并使用 PP-OCRv6 Small 识别关键帧文字。
+
+FrameIsle 基于 [DOVideo-AI](https://github.com/Xiaoc7r/DOVideo-AI/tree/b44f460be6c746a0e6c941f8b850f5580c3fda17) 二次开发，从独立快照开始记录版本历史。原项目的版权声明和许可条款见 [MIT License](LICENSE)。

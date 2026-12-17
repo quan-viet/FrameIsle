@@ -1,0 +1,16 @@
+.idea/
+.DS_Store
+*.iml
+.env
+.env.*
+!.env.example
+server/target/
+server/src/main/resources/ocr-v6/
+client/node_modules/
+client/dist/
+mysql/data/
+mysql/logs/
+redis/data/
+qdrant/data/
+minio/data/
+*.log
