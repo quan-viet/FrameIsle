@@ -1,0 +1,14 @@
+name: Prepare PP-OCRv6 Small
+description: Verify and prepare the detection model, recognition model and character dictionary before Maven packaging.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.13"
+    - name: Download and validate PP-OCRv6 Small
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        python -m pip install onnx==1.20.1 PyYAML==6.0.3
+        python scripts/prepare-ocr-v6.py

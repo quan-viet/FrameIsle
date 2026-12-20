@@ -1,0 +1,5 @@
+{
+  "name": "frameisle-extension",
+  "private": true,
+  "type": "module"
+}
